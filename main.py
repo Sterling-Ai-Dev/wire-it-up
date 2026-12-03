@@ -107,3 +107,101 @@ def list_incidents():
     with db() as conn:
             rows = conn.execute("SELECT * FROM incidents ORDER BY id").fetchall()
     return [dict(r) for r in rows]
+
+# ------------ Checkout ------------------
+class BookingRequest(BaseModel):
+    customer_email: str
+    service: str
+    slot: str # for example "2026-12-15T10:00"
+    price_cents: int = Field(gt=0) # reject 0 and negative prices
+
+@app.post("/bookings/checkout")
+def create_checkout(req: BookingRequest):
+    # 1. Hold the slot by saving a 'ppending' booking.
+    try:
+        with db() as conn:
+            cur = conn.execute(
+                "INSERT INTO bookings (customer_email, service, slot, price_cents, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (req.customer_email, req.service, req.slot, req.price_cents, now()),
+            )
+            booking_id = cur.lastrowid
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="That time slot is already taken")
+
+    # 2. Ask Stripe for a hosted payment page. We tuck our booking id inside
+    #    "metadata" so the webhook can tell us which booking got paid.
+    try:
+        session = stripe.checkout.Session.create(
+            mode="payment",
+            customer_email=req.customer_email,
+            line_items=[{
+                "quantity": 1,
+                "price_data": {
+                    "currency": "usd",
+                    "unit_amount": req.price_cents,
+                    "product_data": {"name": f"{req.service} - {req.slot}"},
+                },
+            }],
+            metadata={"booking_id": str(booking_id)},
+            success_url=f"{BASE_URL}/health",
+            cancel_url=f"{BASE_URL}/health",
+        )
+    except stripe.StripeError:
+        # Payment page could not be created: free the slot so it is not stuck.
+        with db() as conn:
+            conn.execute("UPDATE bookings SET status = 'cancelled' WHERE id = ?", (booking_id,))
+        raise HTTPException(status_code=502, detail="Could not start payment. Please try again.")
+
+    return {"booking_id": booking_id, "checkout_url": session.url}
+
+
+# ---------- Webhook ----------
+
+@app.post("/webhooks/stripe")
+async def stripe_webhook(request: Request):
+    # Use the RAW body. Stripe signed those exact bytes.
+    payload = await request.body()
+    signature = request.headers.get("stripe-signature", "")
+
+    # 1. Is this really from Stripe? If not, reject it.
+    try:
+        stripe.Webhook.construct_event(payload, signature, WEBHOOK_SECRET)
+    except (ValueError, stripe.SignatureVerificationError):
+        raise HTTPException(status_code=400, detail="Invalid signature")
+
+    # The signature is good, so now read the event as a plain Python dictionary.
+    event = json.loads(payload)
+
+    # 2. Everything below happens in ONE transaction: either all of it is saved,
+    #    or none of it is (so a crash lets Stripe's retry try again cleanly).
+    with db() as conn:
+        # 2a. Have we seen this event before?
+        try:
+            conn.execute(
+                "INSERT INTO processed_events (event_id, event_type, received_at) VALUES (?, ?, ?)",
+                (event["id"], event["type"], now()),
+            )
+        except sqlite3.IntegrityError:
+            return {"received": True, "duplicate": True}  # already handled: do nothing
+
+        # 2b. Do the real work for the event types we care about.
+        if event["type"] == "checkout.session.completed":
+            session = event["data"]["object"]
+            booking_id = (session.get("metadata") or {}).get("booking_id")
+
+            if session.get("payment_status") != "paid":
+                pass  # not paid yet (some payment methods are delayed); ignore for now
+            elif not booking_id:
+                log_incident(conn, "paid_no_booking_id",
+                             f"session {session['id']} paid but had no booking_id")
+            else:
+                cur = conn.execute(
+                    "UPDATE bookings SET status = 'confirmed' WHERE id = ? AND status = 'pending'",
+                    (booking_id,),
+                )
+                if cur.rowcount == 0:
+                    log_incident(conn, "paid_not_booked",
+                                 f"session {session['id']} paid but booking {booking_id} was not pending")
+
+    return {"received": True, "duplicate": False}
