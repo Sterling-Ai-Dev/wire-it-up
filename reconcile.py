@@ -25,8 +25,10 @@ def find_paid_not_confirmed(sessions, conn):
                 if not booking_id:
                         problems.append((s["id"], "no booking_id on the payment"))
                         continue
-                row = conn.execute("SELECT status FROM bookings WHERE id = ?", (booking_id,)).fetchone
+                row = conn.execute("SELECT status FROM bookings WHERE id = ?", (booking_id,)).fetchone()
                 if row is None:
+                        problems.append((s["id"], f"booking {booking_id} does not exist"))
+                elif row[0] != "confirmed":
                         problems.append((s["id"], f"booking {booking_id} is '{row[0]}', not confirmed"))
         return problems
 
